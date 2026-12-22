@@ -34,22 +34,34 @@ addEventListener('keydown', (e) => {
   if (e.code === 'Space' || e.code === 'Enter') useQueued = true;
   if (e.code === 'KeyR') { race.reset(); lastCount = 4; }
   if (e.code === 'KeyP') paused = !paused;
-  if (e.code === 'KeyM') toggleMute();
+  if (e.code === 'KeyM') race.say(toggleMute() ? 'SOUND OFF' : 'SOUND ON');
 });
 addEventListener('keyup', (e) => keys.delete(e.code));
+// Losing the tab mid-race pauses instead of handing rivals free laps.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && race.phase === 'racing') paused = true;
+});
 
-// Mouse: hold left/right half to steer, hold to drive, click item slot to use.
+// Mouse/touch: hold left/right half to steer (drag to change sides),
+// hold to drive, click the item slot to use it. The slot rectangle
+// here must match the one drawHud paints.
 function canvasPos(e) {
   const r = canvas.getBoundingClientRect();
   return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
 }
 canvas.addEventListener('pointerdown', (e) => {
   const p = canvasPos(e);
-  if (p.x > 306 && p.x < 402 && p.y > 12 && p.y < 68) { useQueued = true; return; }
+  if (p.x > 348 && p.x < 468 && p.y > 14 && p.y < 66) { useQueued = true; return; }
   mouseDrive = true;
   mouseSteer = p.x < W / 2 ? -0.8 : 0.8;
 });
-addEventListener('pointerup', () => { mouseDrive = false; mouseSteer = 0; });
+canvas.addEventListener('pointermove', (e) => {
+  if (!mouseDrive) return;
+  mouseSteer = canvasPos(e).x < W / 2 ? -0.8 : 0.8;
+});
+const endPointer = () => { mouseDrive = false; mouseSteer = 0; };
+addEventListener('pointerup', endPointer);
+addEventListener('pointercancel', endPointer);
 
 function frame(now) {
   requestAnimationFrame(frame);
@@ -63,15 +75,17 @@ function frame(now) {
     race.step(dt, inp);
     if (race.phase === 'countdown') {
       const n = Math.ceil(race.count);
-      if (n !== lastCount && n >= 1) { lastCount = n; sfx.count(); }
+      if (n !== lastCount && n >= 1) { lastCount = n; sfx.count(n === 1); }
     }
     if (race.banner !== lastBanner) {
       lastBanner = race.banner;
       if (race.banner === 'GO!') sfx.go();
       else if (race.banner.startsWith('ITEM')) sfx.pickup();
+      else if (race.banner === 'BANANA! SPIN!') sfx.spin();
       else if (race.banner.includes('HIT') || race.banner.includes('SPIN')) sfx.hit();
       else if (race.banner.includes('LAP')) sfx.lap();
       else if (race.banner.includes('WIN')) sfx.win();
+      else if (race.banner.startsWith('FINISH')) sfx.lose();
       else if (race.banner) sfx.item();
     }
     if (race.player.pickups > pickupsBefore) sfx.pickup();
@@ -112,7 +126,7 @@ function setupShot(name) {
     });
     race.karts[0].spin = 1.2; race.karts[0].speed = 40;
     race.player.star = 2.4; race.player.boost = 2.4; race.player.pickups = 4;
-    race.shells.push({ d: L + 0.922 * L, lat: -4, owner: 3, speed: 330 });
+    race.shells.push({ d: L + 0.922 * L, lat: -4, owner: 3, speed: 345 });
     race.bananas.push({ d: L + 0.888 * L, lat: -8, owner: 3 });
     for (const b of race.boxes) if (Math.abs(b.s / L - 0.92) < 0.01) b.taken = 6;
     race.say('SHELL HIT ZARA!');
@@ -123,6 +137,7 @@ function setupShot(name) {
       k.speed = 215; k.lat = [-12, 14, -4, 0, 16, -16, 8, -8][i];
     });
     race.player.boost = 1.4; race.player.pickups = 6;
+    race.bestLap = 18.9; race.lastLap = 19.4;
     race.banner = ''; race.bannerT = 0;
     // Cross the line first, then show the win panel over the circuit.
     race.player.d = LAPS * L + 4;
@@ -143,6 +158,12 @@ function runTest() {
   ok('player starts P4', r.positionOf(r.player) === 4);
   ok('15 item boxes', r.boxes.length === 15);
   ok('3 laps', LAPS === 3 && r.lapOf(r.player) === 1);
+  // Overlapping karts shoulder apart instead of passing through.
+  const [a, b] = [r.karts[0], r.karts[1]];
+  a.d = b.d = 500; a.lat = 0; b.lat = 4;
+  for (let i = 0; i < 30; i++) r.separate(1 / 60);
+  ok('karts shoulder apart', Math.abs(b.lat - a.lat) > 12);
+  r.reset();
   // Countdown then GO.
   for (let i = 0; i < 300 && r.phase === 'countdown'; i++) r.step(1 / 60, {});
   ok('countdown reaches GO', r.phase === 'racing');
@@ -167,6 +188,8 @@ function runTest() {
   }
   ok('full race finishes', r.phase === 'finished' && r.player.finished);
   ok('lap counter reached 3/3', r.lapOf(r.player) === 3);
+  ok('best lap banked', r.bestLap > 5 && r.bestLap < 60);
+  ok('gap to leader sane', r.gapToLeader() >= 0);
   ok('picked up items on track', r.player.pickups >= 1);
   ok('position is a real placing', r.positionOf(r.player) >= 1 && r.positionOf(r.player) <= 8);
   ok('race time sane', r.time > 25 && r.time < 240);
@@ -176,15 +199,17 @@ function runTest() {
   return { checks, passed, total: checks.length, summary: r.summarise() };
 }
 function drawTest(c, res) {
-  c.fillStyle = 'rgba(10,14,32,0.94)'; c.fillRect(340, 40, 600, 400);
-  c.strokeStyle = '#37c978'; c.lineWidth = 4; c.strokeRect(340, 40, 600, 400);
+  c.fillStyle = 'rgba(10,14,32,0.94)'; c.fillRect(340, 30, 600, 420);
+  c.strokeStyle = '#37c978'; c.lineWidth = 4; c.strokeRect(340, 30, 600, 420);
   c.font = '900 30px system-ui, sans-serif'; c.textAlign = 'center';
   c.fillStyle = res.passed === res.total ? '#37c978' : '#ff5c5c';
-  c.fillText('TEST ' + (res.passed === res.total ? 'PASS' : 'FAIL') + ' ' + res.passed + '/' + res.total, W / 2, 84);
-  c.font = '600 17px system-ui, sans-serif'; c.textAlign = 'left';
+  c.fillText('TEST ' + (res.passed === res.total ? 'PASS' : 'FAIL') + ' ' + res.passed + '/' + res.total, W / 2, 70);
+  // Row pitch shrinks to fit however many checks the suite grows to.
+  const step = Math.min(24, 356 / res.checks.length);
+  c.font = '600 16px system-ui, sans-serif'; c.textAlign = 'left';
   res.checks.forEach(([name, cond], i) => {
     c.fillStyle = cond ? '#c9f5d8' : '#ffb3b3';
-    c.fillText((cond ? '✓ ' : '✗ ') + name, 390, 122 + i * 24);
+    c.fillText((cond ? '✓ ' : '✗ ') + name, 390, 104 + i * step);
   });
 }
 if (params.has('test')) {

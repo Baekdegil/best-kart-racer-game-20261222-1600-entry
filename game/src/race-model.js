@@ -1,5 +1,8 @@
 // Race model: centreline geometry, kart physics on rails-plus-steering,
 // item boxes, shells and bananas, laps, positions and the finish.
+// Karts are soft bodies now: they shoulder each other aside instead of
+// passing through, and the player's lap times are kept for the HUD
+// summary and the results panel.
 import { CONTROL, RACERS, LAPS, HALF_WIDTH, BOX_ROWS, BOX_LATS, ITEM_CYCLE } from './data-circuit-and-karts.js';
 
 // --- Centreline: closed Catmull-Rom through the control points -----------
@@ -63,6 +66,10 @@ export class Race {
     }));
     this.player = this.karts.find((k) => k.player);
     this.results = [];
+    // Player lap timing: the clock for the current lap starts at GO.
+    this.lapStart = 0;
+    this.lastLap = 0;
+    this.bestLap = 0;
   }
   lapOf(k) { return Math.min(LAPS, Math.max(1, Math.floor(k.d / TRACK_LENGTH) + 1)); }
   order() {
@@ -70,6 +77,11 @@ export class Race {
       (b.finished - a.finished) || (a.finished ? a.finishTime - b.finishTime : b.d - a.d));
   }
   positionOf(k) { return this.order().indexOf(k) + 1; }
+  // Distance the player still has to make up on the race leader.
+  gapToLeader() {
+    const lead = Math.max(...this.karts.map((k) => k.d));
+    return Math.max(0, Math.round(lead - this.player.d));
+  }
 
   giveItem(k) {
     k.item = ITEM_CYCLE[this.itemSeq++ % ITEM_CYCLE.length];
@@ -84,7 +96,7 @@ export class Race {
     if (item === 'boost') { k.boost = 2.2; if (k.player) this.say('TURBO!'); }
     if (item === 'star') { k.star = 3.2; k.boost = Math.max(k.boost, 3.2); if (k.player) this.say('STAR POWER!'); }
     if (item === 'shell') {
-      this.shells.push({ d: k.d + 30, lat: k.lat, owner: k.idx, speed: 330 });
+      this.shells.push({ d: k.d + 30, lat: k.lat, owner: k.idx, speed: 345 });
       if (k.player) this.say('SHELL AWAY!');
     }
     if (item === 'banana') {
@@ -92,6 +104,33 @@ export class Race {
       if (k.player) this.say('BANANA DROPPED!');
     }
     return true;
+  }
+
+  // Soft kart-to-kart contact: overlapping karts shoulder apart across
+  // the track, and the kart behind cannot simply drive through the one
+  // in front — it has to lift, steer around, or spend a turbo/star.
+  separate(dt) {
+    for (let i = 0; i < this.karts.length; i++) {
+      for (let j = i + 1; j < this.karts.length; j++) {
+        const a = this.karts[i], b = this.karts[j];
+        if (a.finished || b.finished) continue;
+        const dd = b.d - a.d;
+        const dl = b.lat - a.lat;
+        if (Math.abs(dd) >= 36 || Math.abs(dl) >= 19) continue;
+        const push = (19 - Math.abs(dl)) * Math.min(1, dt * 9) * 0.5;
+        const dir = dl >= 0 ? 1 : -1;
+        a.lat -= dir * push;
+        b.lat += dir * push;
+        const rear = dd >= 0 ? a : b;
+        const front = dd >= 0 ? b : a;
+        if (rear.boost === 0 && rear.star === 0 && rear.spin === 0) {
+          rear.speed = Math.min(rear.speed, front.speed + 14);
+        }
+      }
+    }
+    for (const k of this.karts) {
+      k.lat = Math.max(-HALF_WIDTH - 26, Math.min(HALF_WIDTH + 26, k.lat));
+    }
   }
 
   // input: {accel, brake, steer:-1..1, use}
@@ -112,17 +151,17 @@ export class Race {
       k.boost = Math.max(0, k.boost - dt);
       k.star = Math.max(0, k.star - dt);
       const offTrack = Math.abs(k.lat) > HALF_WIDTH;
-      let top = (k.player ? 226 : 202 * k.skill) + (k.boost > 0 ? 74 : 0);
-      if (offTrack) top = Math.min(top, 118);
+      let top = (k.player ? 226 : 206 * k.skill) + (k.boost > 0 ? 74 : 0);
+      if (offTrack) top = Math.min(top, 124);
       if (k.spin > 0) top = 26;
 
       if (k.player) {
         if (input.use) this.useItem(k);
-        if (input.accel && k.spin === 0) k.speed += 195 * dt;
+        if (input.accel && k.spin === 0) k.speed += 198 * dt;
         else if (input.brake) k.speed -= 190 * dt;
         else k.speed -= 26 * dt;
         k.speed = Math.max(input.brake ? -42 : 0, Math.min(top, k.speed));
-        const steerRate = 96 * Math.min(1, Math.abs(k.speed) / 120 + 0.25);
+        const steerRate = 100 * Math.min(1, Math.abs(k.speed) / 120 + 0.25);
         k.lat += (input.steer || 0) * steerRate * dt;
         k.lat = Math.max(-HALF_WIDTH - 26, Math.min(HALF_WIDTH + 26, k.lat));
       } else {
@@ -145,14 +184,14 @@ export class Race {
         for (const base of [lapBase, lapBase - TRACK_LENGTH]) {
           const at = base + box.s;
           if (before < at && k.d >= at && Math.abs(k.lat - box.lat) < 17 && !k.item) {
-            box.taken = 6; this.giveItem(k);
+            box.taken = 5; this.giveItem(k);
           }
         }
       }
       // Bananas.
       for (const b of this.bananas) {
         if (b.owner !== k.idx && Math.abs(k.d - b.d) < 16 && Math.abs(k.lat - b.lat) < 15 && k.star === 0) {
-          k.spin = 1.5; k.speed *= 0.25; b.d = -1e9;
+          k.spin = 1.3; k.speed *= 0.25; b.d = -1e9;
           if (k.player) this.say('BANANA! SPIN!');
         }
       }
@@ -162,12 +201,21 @@ export class Race {
           o.spin = 1.4; o.speed *= 0.3;
         }
       }
-      // Lap + finish.
+      // Lap + finish, with the player's lap times banked on the line.
       const lapBefore = Math.floor(before / TRACK_LENGTH);
       const lapAfter = Math.floor(k.d / TRACK_LENGTH);
       if (k.player && lapAfter > lapBefore && k.d > 0) {
-        if (lapAfter === LAPS - 1) this.say('FINAL LAP!');
-        else if (lapAfter < LAPS) this.say('LAP ' + (lapAfter + 1) + ' / ' + LAPS);
+        if (lapAfter === 0) {
+          // Crossing the line off the grid starts lap 1's clock; it is
+          // not a completed lap and must not bank a bogus best time.
+          this.lapStart = this.time;
+        } else {
+          this.lastLap = this.time - this.lapStart;
+          this.lapStart = this.time;
+          if (!this.bestLap || this.lastLap < this.bestLap) this.bestLap = this.lastLap;
+          if (lapAfter === LAPS - 1) this.say('FINAL LAP!');
+          else if (lapAfter < LAPS) this.say('LAP ' + (lapAfter + 1) + ' / ' + LAPS);
+        }
       }
       if (k.d >= LAPS * TRACK_LENGTH && !k.finished) {
         k.finished = true; k.finishTime = this.time;
@@ -178,6 +226,7 @@ export class Race {
         }
       }
     }
+    this.separate(dt);
     for (const box of this.boxes) box.taken = Math.max(0, box.taken - dt);
     // Shells hunt the kart ahead of their owner.
     for (const sh of this.shells) {
@@ -202,6 +251,8 @@ export class Race {
       phase: this.phase, time: +this.time.toFixed(1),
       lap: this.lapOf(p), laps: LAPS, position: this.positionOf(p),
       speed: Math.round(p.speed), item: p.item, pickups: p.pickups,
+      gapToLeader: this.gapToLeader(),
+      lastLap: +this.lastLap.toFixed(1), bestLap: +this.bestLap.toFixed(1),
       finished: p.finished,
       order: this.order().map((k) => k.name),
     };
